@@ -10,8 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from demo import exercise
-from roots import (NoUsableRoot, QuarantinedObject, RepairIncomplete, Roots,
-                   CHUNK)
+from roots import (NoUsableRoot, OverBudget, QuarantinedObject, ReclaimConflict,
+                   RepairIncomplete, Roots, CHUNK)
 
 HERE = str(Path(__file__).resolve().parent)
 KIB = 1024
@@ -467,6 +467,170 @@ class ScenarioThreeTests(unittest.TestCase):
             self.assertEqual(report[1][1],
                              hashlib.sha256(data).hexdigest())
             self.assertEqual(report[2], ('usage', size))
+
+
+RECLAIM_APPROVED = {'east-a': ['shared', 'left'],
+                    'east-b': ['shared', 'right']}
+RECLAIM_KEEP = [('east-a', 'west-a')]
+
+
+def build_reclaim_fixture(path, limit=17):
+    roots = Roots(path, limit)
+    for name, data in (('shared', b'base!'), ('left', b'L'),
+                       ('right', b'R'), ('solo', b'solo!!'),
+                       ('warm', b'warm'), ('incoming', b'fresh')):
+        roots.register(name, data)
+    roots.publish('east-a', ['shared', 'left'])
+    roots.publish('east-b', ['shared', 'right'])
+    roots.publish('west-a', ['solo'])
+    roots.publish('steady', ['warm'])
+    return roots
+
+
+RECLAIM_CHILD = textwrap.dedent('''
+    import os, sys
+    sys.path.insert(0, sys.argv[1])
+    from roots import Roots
+    db, code = sys.argv[2], int(sys.argv[3])
+    def after():
+        present = os.path.isdir(os.path.join(db, 'roots', 'east-a'))
+        present += os.path.isdir(os.path.join(db, 'roots', 'east-b'))
+        assert present == 1, present
+        assert not os.path.exists(os.path.join(db, 'roots', 'job'))
+        os._exit(code)
+    roots = Roots(db, 17)
+    roots.publish_reclaimed(
+        'job', ['incoming'],
+        {'east-a': ['shared', 'left'], 'east-b': ['shared', 'right']},
+        [('east-a', 'west-a')], after_first_retire=after)
+''')
+
+
+class ReclaimPlanTests(unittest.TestCase):
+    def test_plans_minimise_cost_then_count(self):
+        with TemporaryDirectory() as temp:
+            roots = build_reclaim_fixture(temp)
+            costs = {'east-a': 2, 'east-b': 2, 'west-a': 5}
+            plan = roots.plan_reclaim(['incoming'], costs,
+                                      [('east-a', 'west-a')])
+            self.assertEqual(plan, {'retire': ('east-a', 'east-b'),
+                                    'cost': 4, 'usage': 15})
+            self.assertEqual(roots.usage(), 17)
+            self.assertEqual(
+                roots.plan_reclaim(['incoming'], costs,
+                                   [('east-a', 'east-b')]),
+                {'retire': ('west-a',), 'cost': 5, 'usage': 16})
+            self.assertEqual(
+                roots.plan_reclaim(['shared', 'incoming'], costs,
+                                   [('east-a', 'west-a')]),
+                {'retire': ('west-a',), 'cost': 5, 'usage': 16})
+            self.assertEqual(roots.plan_reclaim(['shared'], {}),
+                             {'retire': (), 'cost': 0, 'usage': 17})
+            with self.assertRaises(OverBudget):
+                roots.publish('incoming', ['incoming'])
+
+    def test_plan_validation_and_missing_inputs(self):
+        with TemporaryDirectory() as temp:
+            roots = build_reclaim_fixture(temp)
+            with self.assertRaises(FileNotFoundError):
+                roots.plan_reclaim(['incoming'], {'ghost': 1})
+            with self.assertRaises(FileNotFoundError):
+                roots.plan_reclaim(['absent'], {})
+            for bad in ({'east-a': True}, {'east-a': -1},
+                        {'east-a': 1000001}, {'east-a': 1.5}):
+                with self.assertRaises(ValueError):
+                    roots.plan_reclaim(['incoming'], bad)
+            for bad in ([['east-a']] * 9, [('east-a', 'east-a')], [[],]):
+                with self.assertRaises(ValueError):
+                    roots.plan_reclaim(['incoming'],
+                                       {'east-a': 1}, bad)
+            with self.assertRaises(OverBudget):
+                roots.plan_reclaim(['incoming'], {'east-a': 1},
+                                   [('ghost',)])
+
+    def test_plan_ties_break_by_sorted_names(self):
+        with TemporaryDirectory() as temp:
+            roots = Roots(temp, 3)
+            roots.register('n', b'N')
+            for name, data in (('aa', b'a'), ('bb', b'b'), ('cc', b'c')):
+                roots.register(name, data)
+                roots.publish(name, [name])
+            plan = roots.plan_reclaim(['n'], {'aa': 1, 'bb': 1, 'cc': 1})
+            self.assertEqual(plan['retire'], ('aa',))
+            self.assertEqual(plan['cost'], 1)
+
+
+class ReclaimPublishTests(unittest.TestCase):
+    def test_conflict_and_overbudget_leave_every_root(self):
+        with TemporaryDirectory() as temp:
+            roots = build_reclaim_fixture(temp)
+            roots.publish('guard', ['shared'])
+            with self.assertRaises(OverBudget):
+                roots.publish_reclaimed('job', ['incoming'],
+                                        RECLAIM_APPROVED, RECLAIM_KEEP)
+            for name in ('east-a', 'east-b', 'west-a', 'steady', 'guard'):
+                self.assertTrue((roots.roots / name).is_dir(), name)
+            self.assertFalse((roots.roots / 'job').exists())
+            roots.retire('guard')
+            changed = dict(RECLAIM_APPROVED)
+            changed['east-a'] = ['shared', 'warm']
+            with self.assertRaises(ReclaimConflict):
+                roots.publish_reclaimed('job', ['incoming'], changed,
+                                        RECLAIM_KEEP)
+            with self.assertRaises(ReclaimConflict):
+                roots.publish_reclaimed('job', ['incoming'], RECLAIM_APPROVED,
+                                        [('east-a', 'east-b')])
+            for name in ('east-a', 'east-b', 'west-a', 'steady'):
+                self.assertTrue((roots.roots / name).is_dir(), name)
+            self.assertFalse((roots.roots / 'job').exists())
+
+    def test_callback_exception_restores_every_root(self):
+        with TemporaryDirectory() as temp:
+            roots = build_reclaim_fixture(temp)
+            def observe():
+                self.assertTrue((roots.roots / 'west-a').is_dir())
+                raise RuntimeError('stop')
+            with self.assertRaises(RuntimeError):
+                roots.publish_reclaimed('job', ['incoming'],
+                                        RECLAIM_APPROVED, RECLAIM_KEEP,
+                                        after_first_retire=observe)
+            self.assertEqual(sorted(p.name for p in roots.roots.iterdir()),
+                             ['east-a', 'east-b', 'steady', 'west-a'])
+            self.assertFalse((roots.roots / 'job').exists())
+            self.assertEqual(roots.usage(), 17)
+
+    def test_process_exit_midway_reopens_with_old_state_then_delivers(self):
+        with TemporaryDirectory() as temp:
+            temp = Path(temp)
+            roots = build_reclaim_fixture(temp)
+            helper = temp / 'reclaim-child.py'
+            helper.write_text(RECLAIM_CHILD)
+            result = subprocess.run(
+                [sys.executable, '-I', str(helper), HERE, str(temp), '41'],
+                capture_output=True)
+            self.assertEqual(result.returncode, 41, result.stderr.decode())
+            fresh = Roots(temp, 17)
+            self.assertEqual(fresh.usage(), 17)
+            for name in ('east-a', 'east-b', 'west-a', 'steady'):
+                self.assertTrue((fresh.roots / name).is_dir(), name)
+            self.assertEqual((fresh.roots / 'east-a' / 'left').read_bytes(),
+                             b'L')
+            self.assertTrue(
+                (fresh.roots / 'east-a' / 'shared').samefile(
+                    fresh.objects / 'shared'))
+            self.assertFalse((fresh.roots / 'job').exists())
+            job = fresh.publish_reclaimed('job', ['incoming'],
+                                          RECLAIM_APPROVED, RECLAIM_KEEP)
+            self.assertEqual((job / 'incoming').read_bytes(), b'fresh')
+            self.assertTrue((job / 'incoming').samefile(
+                fresh.objects / 'incoming'))
+            self.assertFalse((fresh.roots / 'east-a').exists())
+            self.assertFalse((fresh.roots / 'east-b').exists())
+            self.assertEqual((fresh.roots / 'west-a' / 'solo').read_bytes(),
+                             b'solo!!')
+            self.assertEqual((fresh.roots / 'steady' / 'warm').read_bytes(),
+                             b'warm')
+            self.assertEqual(fresh.usage(), 15)
 
 
 if __name__ == '__main__':
