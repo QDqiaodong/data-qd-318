@@ -22,6 +22,19 @@ MAX_KEEP_GROUPS = 8
 MAX_KEEP_GROUP = 8
 MAX_COST = 1000000
 
+MAX_MANIFEST = 32
+MAX_OBJECT_BYTES = 64 * 1024 * 1024
+MAX_REGISTRY_OBJECTS = 128
+DIGEST_RE = re.compile(r'[0-9a-f]{64}')
+
+
+class TransferError(Exception):
+    pass
+
+
+class _RetryReceive(Exception):
+    """Internal: a reused object failed re-verification; re-plan the fetch."""
+
 
 class OverBudget(ValueError):
     pass
@@ -246,7 +259,10 @@ class Roots:
 
     def usage(self):
         with self._lock():
-            return self._bytes(self.roots.glob('*/*'))
+            return self._usage_locked()
+
+    def _usage_locked(self):
+        return self._bytes(self.roots.glob('*/*'))
 
     def publish(self, name, objects):
         target = self.roots / _name(name)
@@ -848,3 +864,383 @@ class Roots:
                         stream.close()
                     except Exception:
                         pass
+
+
+# ------------------------------------------------------------- cross-library
+
+
+def _valid_digest(value):
+    return isinstance(value, str) and DIGEST_RE.fullmatch(value) is not None
+
+
+def _validate_manifest(offer):
+    if not isinstance(offer, dict) or not offer:
+        raise ValueError('offer must be a non-empty mapping')
+    if len(offer) > MAX_MANIFEST:
+        raise ValueError('offer has too many members')
+    declared = {}
+    for member, entry in offer.items():
+        if not isinstance(member, str) or not NAME.fullmatch(member):
+            raise ValueError('invalid offer member name')
+        if (not isinstance(entry, tuple) or len(entry) != 2
+                or type(entry[0]) is not int
+                or isinstance(entry[0], bool)
+                or not 0 <= entry[0] <= MAX_OBJECT_BYTES
+                or not _valid_digest(entry[1])):
+            raise ValueError('malformed offer entry: %r' % (member,))
+        digest = entry[1]
+        if digest in declared and declared[digest] != entry[0]:
+            raise ValueError('same digest declared with different lengths')
+        declared[digest] = entry[0]
+
+
+class Sender:
+    """Read-only side of a library that serves sealed objects over a wire."""
+
+    def __init__(self, library):
+        if not isinstance(library, Roots):
+            raise ValueError('Sender requires a Roots library')
+        self._library = library
+
+    def _member_state(self, member):
+        """Return (path, length, digest) for a servable member or raise."""
+        library = self._library
+        if not NAME.fullmatch(member):
+            raise TransferError('invalid member name: %r' % (member,))
+        seal_path = library.seals / member
+        if not seal_path.is_file():
+            raise TransferError('member is not sealed: %s' % member)
+        if library._is_quarantined(member):
+            raise TransferError('member is quarantined: %s' % member)
+        path = library.objects / member
+        if not path.is_file():
+            raise TransferError('member object is missing: %s' % member)
+        seal = library._load_seal(seal_path)
+        with path.open('rb') as stream:
+            if not library._verify_stream(stream, seal):
+                raise TransferError('member content does not match seal: %s'
+                                    % member)
+            digest = hashlib.sha256()
+            length = 0
+            stream.seek(0)
+            while True:
+                chunk = stream.read(CHUNK)
+                if not chunk:
+                    break
+                length += len(chunk)
+                digest.update(chunk)
+        if length != seal['length']:
+            raise TransferError('member length mismatch: %s' % member)
+        return path, length, digest.hexdigest()
+
+    def offer(self, root):
+        library = self._library
+        root_name = _name(root)
+        root_path = library.roots / root_name
+        with library._lock():
+            if not root_path.is_dir():
+                raise FileNotFoundError(root_path)
+            members = sorted(
+                entry.name for entry in root_path.iterdir()
+                if entry.is_file() and NAME.fullmatch(entry.name))
+            manifest = {}
+            for member in members:
+                _, length, digest = self._member_state(member)
+                manifest[member] = (length, digest)
+        return manifest
+
+    def send(self, root, member):
+        library = self._library
+        root_name = _name(root)
+        member = _name(member)
+        root_path = library.roots / root_name
+        with library._lock():
+            if not root_path.is_dir():
+                raise FileNotFoundError(root_path)
+            if not (root_path / member).is_file():
+                raise FileNotFoundError(root_path / member)
+            path, _, _ = self._member_state(member)
+
+            def stream():
+                with path.open('rb') as source:
+                    while True:
+                        chunk = source.read(CHUNK)
+                        if not chunk:
+                            return
+                        yield chunk
+
+            return stream()
+
+
+def _invent_name(base, taken):
+    stem = base[:60]
+    candidate = stem
+    counter = 1
+    while candidate in taken:
+        suffix = '-%d' % counter
+        candidate = stem[:64 - len(suffix)] + suffix
+        counter += 1
+    taken.add(candidate)
+    return candidate
+
+
+def _receive_roots_method(self, name, offer, fetch, *, wire_limit):
+    name = _name(name)
+    _validate_manifest(offer)
+    if not callable(fetch):
+        raise ValueError('fetch must be callable')
+    if type(wire_limit) is not int or wire_limit < 0:
+        raise ValueError('wire_limit must be a non-negative integer')
+
+    target_root = self.roots / name
+    members = tuple(sorted(offer))
+    with self._lock():
+        if target_root.exists():
+            raise FileExistsError(target_root)
+
+    budget_left = wire_limit
+    spooled = {}          # digest -> verified spool Path
+    spool_dir = TemporaryDirectory(dir=self.base)
+    staging = Path(spool_dir.name)
+    try:
+        # Empty objects need no wire bytes; create their verified spool now.
+        for member in members:
+            length, digest = offer[member]
+            if length == 0 and digest not in spooled:
+                empty_path = staging / digest
+                empty_path.write_bytes(b'')
+                spooled[digest] = empty_path
+        while True:
+            with self._lock():
+                local, pending, mapping = self._receive_plan_locked(
+                    offer, members, spooled)
+            if not pending:
+                try:
+                    with self._lock():
+                        root_path, final = self._receive_commit_locked(
+                            name, members, mapping, local, spooled, offer)
+                except _RetryReceive:
+                    # A reused object proved corrupt and was quarantined;
+                    # re-plan and obtain the correct bytes ourselves.
+                    continue
+                member_map = {
+                    member: final[offer[member][1]] for member in members}
+                return root_path, member_map
+
+            _member, length, digest = pending[0]
+            if length > budget_left:
+                raise TransferError('wire budget exhausted')
+            budget_left -= length
+
+            # The lock is released here on purpose: another instance may have
+            # to run scrub inside this fetch call before the bytes arrive.
+            try:
+                wire = fetch(digest)
+            except TransferError:
+                raise
+            except Exception as exc:
+                raise TransferError('source is unreachable: %r'
+                                    % (exc,)) from None
+            try:
+                iterator = iter(wire)
+            except TypeError:
+                raise TransferError('fetch did not return an iterable stream')
+            spool_path = staging / digest
+            received = 0
+            hasher = hashlib.sha256()
+            try:
+                with spool_path.open('wb') as sink:
+                    for chunk in iterator:
+                        if not isinstance(chunk, bytes) or not chunk:
+                            raise TransferError('malformed wire chunk')
+                        if len(chunk) > CHUNK:
+                            raise TransferError('wire chunk exceeds 64 KiB')
+                        received += len(chunk)
+                        if received > length:
+                            raise TransferError('stream longer than declared')
+                        hasher.update(chunk)
+                        sink.write(chunk)
+                        sink.flush()
+                        os.fsync(sink.fileno())
+            except TransferError:
+                raise
+            except Exception as exc:
+                raise TransferError('wire stream failed: %r' % (exc,)) from None
+            if received != length or hasher.hexdigest() != digest:
+                raise TransferError('wire stream failed verification')
+            spooled[digest] = spool_path
+    finally:
+        spool_dir.cleanup()
+
+
+def _receive_plan_locked(self, offer, members, spooled):
+    """Build a reuse/fetch plan from the current on-disk state."""
+    verified = {}          # digest -> local registration name
+    for entry in sorted(self.objects.iterdir()):
+        if not entry.is_file() or not NAME.fullmatch(entry.name):
+            continue
+        if self._is_quarantined(entry.name):
+            continue
+        seal_path = self.seals / entry.name
+        if not seal_path.is_file():
+            continue
+        try:
+            seal = self._load_seal(seal_path)
+        except ValueError:
+            continue
+        try:
+            with entry.open('rb') as stream:
+                if not self._verify_stream(stream, seal):
+                    continue
+                hasher = hashlib.sha256()
+                length = 0
+                stream.seek(0)
+                while True:
+                    chunk = stream.read(CHUNK)
+                    if not chunk:
+                        break
+                    length += len(chunk)
+                    hasher.update(chunk)
+        except OSError:
+            continue
+        if length != seal['length']:
+            continue
+        verified.setdefault(hasher.hexdigest(), entry.name)
+
+    mapping = {}
+    local = {}
+    pending = []
+    taken = set(verified.values())
+    for member in members:
+        length, digest = offer[member]
+        if digest in mapping:
+            continue
+        if digest in verified:
+            local_name = verified[digest]
+            mapping[digest] = local_name
+            local[digest] = local_name
+        elif digest in spooled:
+            mapping[digest] = _invent_name(member, taken)
+        else:
+            pending.append((member, length, digest))
+
+    # Every still-pending digest needs its own fresh registration slot.
+    if len(taken) + len(pending) > MAX_REGISTRY_OBJECTS:
+        raise OverBudget('registry object limit exceeded')
+
+    # Inode-byte pre-check: current active union plus distinct new payloads.
+    local_digests = set(local)
+    new_bytes = 0
+    counted = set()
+    for member in members:
+        length, digest = offer[member]
+        if digest not in local_digests and digest not in counted:
+            counted.add(digest)
+            new_bytes += length
+    if self._usage_locked() + new_bytes > self.limit:
+        raise OverBudget('active root budget exceeded')
+    return local, pending, mapping
+
+
+def _receive_commit_locked(self, root_name, members, mapping, local,
+                           spooled, offer):
+    """Re-verify everything under the lock and publish the new root.
+
+    Any failure leaves the registry, seals, roots and usage unchanged apart
+    from quarantine markers that other code is entitled to retain.
+    """
+    target_root = self.roots / root_name
+    if target_root.exists():
+        raise FileExistsError(target_root)
+
+    final = {}                 # digest -> registration name
+    created = []               # (object_path, seal_path) created here
+    try:
+        for member in members:
+            length, digest = offer[member]
+            if digest in final:
+                continue
+            if digest in local:
+                local_name = local[digest]
+                path = self.objects / local_name
+                if not path.is_file() or self._is_quarantined(local_name):
+                    # Another instance already isolated it: recover via wire.
+                    raise _RetryReceive(local_name)
+                seal_path = self.seals / local_name
+                if not seal_path.is_file():
+                    raise _RetryReceive(local_name)
+                seal = self._load_seal(seal_path)
+                with path.open('rb') as stream:
+                    if not self._verify_stream(stream, seal):
+                        self._quarantine_locked(local_name, path)
+                        raise _RetryReceive(local_name)
+                final[digest] = local_name
+                continue
+
+            target_name = mapping[digest]
+            target_path = self.objects / target_name
+            if target_path.exists():
+                # Same name, different content: keep the old registration and
+                # invent a distinct one for the incoming content.
+                target_name = _invent_name(
+                    target_name,
+                    set(p.name for p in self.objects.iterdir()))
+                target_path = self.objects / target_name
+            source = spooled.get(digest)
+            if source is None or not source.is_file():
+                raise TransferError('verified payload is missing: %s'
+                                    % target_name)
+            os.link(source, target_path)
+            seal = self._seal_file(target_path)
+            seal_path = self.seals / target_name
+            self._atomic_write(seal_path, json.dumps(seal))
+            created.append((target_path, seal_path))
+            final[digest] = target_name
+
+        if len([p for p in self.objects.iterdir() if p.is_file()]) > \
+                MAX_REGISTRY_OBJECTS:
+            raise OverBudget('registry object limit exceeded')
+
+        with TemporaryDirectory(dir=self.base) as tmp:
+            candidate = Path(tmp) / 'root'
+            candidate.mkdir()
+            member_paths = []
+            linked = set()
+            for member in members:
+                digest = offer[member][1]
+                if digest in linked:
+                    continue
+                linked.add(digest)
+                target_name = final[digest]
+                os.link(self.objects / target_name,
+                        candidate / target_name)
+                member_paths.append(candidate / target_name)
+            if self._bytes([*self.roots.glob('*/*'),
+                            *member_paths]) > self.limit:
+                raise OverBudget('active root budget exceeded')
+            candidate.rename(target_root)
+            self._fsync_dir(self.roots)
+    except BaseException:
+        # Roll back anything this commit created. Pre-existing registrations,
+        # seals and quarantine markers are deliberately left untouched.
+        for object_path, seal_path in created:
+            try:
+                object_path.unlink()
+            except FileNotFoundError:
+                pass
+            try:
+                seal_path.unlink()
+            except FileNotFoundError:
+                pass
+        try:
+            if target_root.exists() and not target_root.is_dir():
+                target_root.unlink()
+        except OSError:
+            pass
+        raise
+    return target_root, final
+
+
+Roots.receive = _receive_roots_method
+Roots._receive_plan_locked = _receive_plan_locked
+Roots._receive_commit_locked = _receive_commit_locked

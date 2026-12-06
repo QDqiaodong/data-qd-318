@@ -37,6 +37,53 @@ file contents and the inodes shared with registered objects; directory inode
 identity need not survive. Installs must be POSIX and single-writer for a
 reclaim request.
 
+## Cross-library delivery
+
+`Sender(library)` wraps a library as the read-only source of a transfer. Its
+filesystem is never shared with the receiver; bytes move only through the
+callable streams the caller provides.
+
+- `offer(root)` returns `{member: (length, whole-object-sha256-hex)}` for the
+  active root, computed from the real files and their current seals. A missing
+  root raises `FileNotFoundError`; a member that is unsealed, quarantined or no
+  longer matches its seal raises `TransferError`.
+- `send(root, member)` returns a one-shot iterator of 1..64 KiB byte chunks
+  (an empty object yields no chunks) and only serves members of that root that
+  pass the same checks. The source root and its normal objects stay in place
+  for the whole delivery.
+
+`Roots.receive(name, offer, fetch, *, wire_limit)` is the receiving side.
+`fetch(digest)` returns a stream in the same chunk format; each digest may be
+requested at most once and the stream is checked for declared length and
+whole-object digest. `wire_limit` bounds the total body bytes of this call:
+the declared length is reserved before every request, so an over-budget object
+is never requested and `TransferError` is raised instead. A stream that yields
+more bytes than declared is also a bad stream.
+
+Content-addressed reuse is local-first. A digest already backed by a verified,
+non-quarantined local registration is reused with no request for its body, and
+several source names sharing one content land on one receiving inode. The same
+name with different content is never overwritten (the incoming object gets a
+fresh registration name); different names with identical content are shared.
+Objects that are missing or can no longer be reused are fetched from the
+source. `fetch` may block until another instance successfully calls `scrub` on
+this library; if a reuse candidate is found quarantined or corrupt at commit
+time it is isolated and the correct bytes are re-fetched, as long as both the
+wire and inode budgets still allow delivery.
+
+On success it returns `(Path, {source_member: target_registration_name})`. The
+new root is assembled from distinct target registration names as real hard
+links readable through the existing `checkout`, and is only published once the
+whole link set exists. Commit accounting uses the inode union of the current
+active roots and the delivered members; `OverBudget` is raised when it does not
+fit, and the registry is capped at 128 objects. Bad streams, unreachable
+sources and budget failures leave no new root, no new registration and no
+increase in active-root usage; quarantine markers, original bytes and
+registrations made by another instance are preserved. A new-root name clash
+raises the usual `FileExistsError`. Offers carry 1..32 members, each 0..64 MiB,
+and equal digests must declare equal lengths; `wire_limit` is a non-negative
+int. Invalid input raises `ValueError`.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The demo creates synthetic build bytes in a temporary directory.
