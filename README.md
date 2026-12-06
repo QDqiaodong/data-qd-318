@@ -84,6 +84,67 @@ raises the usual `FileExistsError`. Offers carry 1..32 members, each 0..64 MiB,
 and equal digests must declare equal lengths; `wire_limit` is a non-negative
 int. Invalid input raises `ValueError`.
 
+## Independent build witnesses
+
+A build job ties a product to the exact inputs a compiler actually saw, so a
+cached body is reused only when its content is backed by agreeing witnesses
+and the caller's present inputs still match.
+
+`start_build(job, spool_limit)` creates a job (at most 16). `spool_limit` is a
+non-negative integer bounding every byte the job holds in staging at any
+instant. A duplicate job name raises `FileExistsError`.
+
+`record_build(job, worker, candidates, *, run=None, attested=None)` takes the
+actual inputs selected by the `checkout` rules (same candidate shape and
+first-healthy selection) and fingerprints them by role, byte length and
+whole-file SHA-256; root names and file names are ignored. Pass exactly one of
+`run` or `attested`. `run(inputs)` receives the role-to-handle mapping, whose
+handles begin at offset 0, and returns a one-shot `bytes` stream of 1..64 KiB
+chunks (no chunks for an empty product). `attested` is a `(length,
+lowercase-sha256)` pair the executor derived independently, with no body. Both
+forms return that tuple. At most three workers may record; the first witness
+fixes the input identity, and two agreeing witnesses confirm it. A reopened
+job keeps its witnesses, and a later attestation can confirm a body an
+earlier `run` staged. Duplicate workers, an over-count, recording after
+completion or inputs that differ from the fixed identity raise
+`BuildWitnessError` before `run` is called. Unconfirmed bodies may be
+discarded.
+
+`finish_build(job, name, candidates, rerun, *, before_publish=None)` also takes
+the present inputs, re-checks their identity and the witness, and then either
+uses the retained, verified body or calls `rerun(worker, inputs)` at most once
+for a supporting worker (same stream format as `run`). The product body is
+re-verified by length and digest, then delivered: the new root and its only
+file are both named `name`, the file is a real hard link to a sealed
+registration, and admission uses the actual `(st_dev, st_ino)` budget. On
+success it returns `(Path, peak_bytes)`, where `peak_bytes` is the job's
+cross-process staging peak across all candidates, recovery bodies and partial
+or complete products, counting one body once even when hard-linked. Except for
+the single 64 KiB chunk briefly held while streaming, nothing exceeds
+`spool_limit` at any instant, and no body is buffered elsewhere in memory.
+
+`before_publish()` runs once, after the confirmed body is verified and
+recoverable across processes but before anything is externally visible and
+while the body is not `rerun`-dependent. Raising propagates unchanged;
+`os._exit` leaves no new active root, no registration a later `publish` could
+reference, and no added usage. A retry must deliver that body without calling
+`rerun`. Exiting at any other moment keeps a published root, its registration
+and its delivery witness together; if not yet published the job may be
+retried and the verified body that reached the callback is never lost. Power
+failure recovery is out of scope.
+
+`checkout_build(job, candidates)` returns, in a context, the first of its own
+ordered candidates that is both healthy and has the witnessed input identity,
+yielding `(input root name, role handles, product handle)`. The product passes
+its seal and matches the witnessed result. All handles start at offset 0 and
+close on exit. Jobs are capped at 16 and products at 8 MiB. Malformed
+arguments raise `ValueError`; a duplicate job or a result name that clashes
+with an existing root or registration raises `FileExistsError`; an
+insufficient active budget raises `OverBudget`. A missing job, too few
+witnesses, mismatched inputs, duplicate or over-count witnesses, recording or
+delivery after completion, or no usable body raise `BuildWitnessError`.
+Failures leave no new root, registration or added `usage()`.
+
 ## Run locally
 
 Python 3.9+ and the standard library. The demo creates synthetic build bytes in a temporary directory.
